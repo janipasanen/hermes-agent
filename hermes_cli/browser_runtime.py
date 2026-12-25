@@ -7,6 +7,9 @@ one-shot ``pm.ensure("chromium")``) does so itself and then asks again.
 from __future__ import annotations
 
 import os
+import platform
+import subprocess
+import sys
 from pathlib import Path
 
 import pm
@@ -21,6 +24,109 @@ BAKED_EXECUTABLE_FILE = Path("/etc/hermes/chromium-executable-path")
 # Distribution command names for a system Chromium, used only where pm builds none for this target
 # (Termux: `pkg install chromium` from x11-repo).
 _SYSTEM_CHROMIUM_COMMANDS = ("chromium", "chromium-browser")
+
+# Chrome for Testing — the build `pm install chromium` stages and the Docker image bakes — has
+# required macOS 11 since milestone 131, and Playwright's mirror builds carry the same floor. On a
+# macOS below this one the staged binary is present and unusable: it dies in dyld with
+# "Library not loaded: .../AVFAudio.framework" before CDP ever listens. So a resolved path there is
+# worse than no path, and the host's own browser application is what can actually run.
+_MACOS_CHROME_FLOOR_MAJOR = 11
+
+# Installed browser applications a pre-Big-Sur macOS can still run (Chrome 128 is the last build
+# that supports Catalina), in preference order.
+_MACOS_BROWSER_APPS = (
+    "Google Chrome",
+    "Chromium",
+    "Microsoft Edge",
+    "Brave Browser",
+    "Vivaldi",
+    "Google Chrome for Testing",
+)
+
+_PROBE_TIMEOUT_S = 8.0
+_runnable_cache: dict[tuple[str, float], bool] = {}
+
+
+def _macos_major_version() -> int | None:
+    """The running macOS major version, or ``None`` off macOS."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        release = platform.mac_ver()[0]
+    except (OSError, ValueError):  # pragma: no cover - platform probing is total in practice
+        return None
+    try:
+        return int(release.split(".")[0]) if release else None
+    except ValueError:
+        return None
+
+
+def pre_big_sur_macos() -> bool:
+    """True on a macOS older than 11 (Catalina and below), where Chrome for Testing cannot run."""
+    major = _macos_major_version()
+    return major is not None and major < _MACOS_CHROME_FLOOR_MAJOR
+
+
+def _binary_runs(binary: str) -> bool:
+    """Whether ``binary --version`` succeeds on this host (cached per path + mtime)."""
+    try:
+        stamp = os.stat(binary).st_mtime
+    except OSError:
+        return False
+    key = (binary, stamp)
+    if key in _runnable_cache:
+        return _runnable_cache[key]
+    try:
+        done = subprocess.run(
+            [binary, "--version"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=_PROBE_TIMEOUT_S,
+        )
+        runs = done.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        runs = False
+    _runnable_cache[key] = runs
+    return runs
+
+
+def _app_bundle_executable(app: Path) -> Path | None:
+    """``Foo.app``'s main executable: ``CFBundleExecutable`` when readable, else the only file."""
+    macos = app / "Contents" / "MacOS"
+    if not app.is_dir() or not macos.is_dir():
+        return None
+    name: str | None = None
+    try:
+        import plistlib
+
+        info = plistlib.loads((app / "Contents" / "Info.plist").read_bytes())
+        declared = info.get("CFBundleExecutable")
+        name = declared if isinstance(declared, str) else None
+    except (OSError, ValueError):
+        name = None
+    if name and (macos / name).is_file():
+        return macos / name
+    candidates = sorted(p for p in macos.iterdir() if p.is_file())
+    return candidates[0] if candidates else None
+
+
+def macos_app_browsers() -> list[str]:
+    """Executables of installed browser applications this host could launch, in preference order.
+
+    Empty off macOS and on every host whose staged Chrome runs, so the caller stays on pm's build.
+    """
+    if not pre_big_sur_macos():
+        return []
+    roots = (Path("/Applications"), Path.home() / "Applications")
+    found: list[str] = []
+    for name in _MACOS_BROWSER_APPS:
+        for root in roots:
+            executable = _app_bundle_executable(root / f"{name}.app")
+            if executable is not None and _binary_runs(str(executable)):
+                found.append(str(executable))
+    return found
+
 
 
 def _configured_executable() -> str | None:
@@ -73,11 +179,21 @@ def chromium_executable(*, allow_override: bool = True) -> str | None:
     Order: ``browser.executable_path`` (skipped with ``allow_override=False``, for callers that need
     pm's own build) -> pm's installed ``chromium`` -> the Docker image's baked path -> a system
     ``chromium`` / ``chromium-browser`` on PATH, only on targets pm builds no Chromium for (Termux).
+
+    On a macOS older than 11 the staged Chrome-for-Testing build cannot launch at all, so there the
+    order becomes: a staged binary that proves it runs -> an installed browser application the host
+    can actually run (``/Applications/Google Chrome.app`` and friends) -> whatever else is left.
     """
     if allow_override and (override := _configured_executable()):
         return override
-    if found := _pm_executable() or _baked_executable():
-        return found
+    staged = _pm_executable() or _baked_executable()
+    if pre_big_sur_macos():
+        if staged is not None and _binary_runs(staged):
+            return staged
+        if app := macos_app_browsers():
+            return app[0]
+    if staged is not None:
+        return staged
     return _system_executable() if _pm_has_no_chromium() else None
 
 
@@ -91,6 +207,10 @@ def chromium_missing_hint() -> str:
     if is_termux():
         return ("No Chromium found: pm builds none for Termux. Install one with "
                 "`pkg install x11-repo && pkg install chromium`, or set browser.executable_path.")
+    if pre_big_sur_macos():
+        return (f"No browser found for macOS {platform.mac_ver()[0] or '10.x'}: Chrome for Testing needs macOS 11 "
+                "or newer, so `hermes pm install chromium` stages a binary this host cannot launch. Install "
+                "Google Chrome (or Chromium/Edge/Brave) in /Applications, or set browser.executable_path.")
     if baked_marker_present():
         return ("The image's Chromium is missing: pull the current Hermes image and recreate the "
                 "container (a volume mounted over the image's tool store hides it).")
@@ -98,3 +218,4 @@ def chromium_missing_hint() -> str:
         return ("No Chromium found: pm builds none for this platform. Install your distribution's "
                 "chromium package, or set browser.executable_path.")
     return "Chromium is not installed: run `hermes pm install chromium`."
+

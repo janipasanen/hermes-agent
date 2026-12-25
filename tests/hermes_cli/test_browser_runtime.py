@@ -37,6 +37,19 @@ def homes(tmp_path, monkeypatch):
     return tmp_path
 
 
+@pytest.fixture(autouse=True)
+def modern_macos(monkeypatch):
+    """Default the suite to a macOS whose staged Chrome runs.
+
+    These tests run on the maintainer's Catalina box as well as on CI, so pin the platform
+    question instead of inheriting it: the pre-Big-Sur policy has its own tests below.
+    """
+    monkeypatch.setattr(browser_runtime, "pre_big_sur_macos", lambda: False)
+    browser_runtime._runnable_cache.clear()
+    return None
+
+
+
 def _write_config(home, text):
     home.mkdir(parents=True, exist_ok=True)
     (home / "config.yaml").write_text(text, encoding="utf-8")
@@ -145,3 +158,106 @@ def test_termux_hint_never_mentions_npm(homes, monkeypatch):
     monkeypatch.setattr(runtime, "is_termux", lambda: True)
     hint = browser_runtime.chromium_missing_hint()
     assert "pkg install" in hint and "npm" not in hint and "npx" not in hint
+
+
+# --- macOS below Big Sur: the staged Chrome-for-Testing build cannot launch -------------
+
+def _fake_app(tmp_path, name, executable):
+    app = tmp_path / "Applications" / f"{name}.app"
+    macos = app / "Contents" / "MacOS"
+    macos.mkdir(parents=True)
+    (app / "Contents" / "Info.plist").write_bytes(
+        b'<?xml version="1.0" encoding="UTF-8"?>\n'
+        b'<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+        b'<plist version="1.0"><dict><key>CFBundleExecutable</key><string>'
+        + executable.encode() + b"</string></dict></plist>\n"
+    )
+    binary = macos / executable
+    binary.write_text("#!/bin/sh\n", encoding="utf-8")
+    binary.chmod(0o755)
+    return binary
+
+
+def test_app_bundle_executable_reads_cf_bundle_executable(tmp_path):
+    binary = _fake_app(tmp_path, "Google Chrome", "Google Chrome")
+    # A decoy file with a different name must not be mistaken for the bundle's executable.
+    (binary.parent / "helper").write_text("", encoding="utf-8")
+
+    assert browser_runtime._app_bundle_executable(binary.parents[2]) == binary
+
+
+def test_macos_app_browsers_is_empty_above_the_floor(tmp_path, monkeypatch):
+    monkeypatch.setattr(browser_runtime, "pre_big_sur_macos", lambda: False)
+    assert browser_runtime.macos_app_browsers() == []
+
+
+def test_old_macos_skips_a_staged_build_that_cannot_launch(homes, monkeypatch):
+    binary, _ = _fake_pm_chromium(homes / "tools")
+    app_browser = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+    monkeypatch.setattr(browser_runtime, "pre_big_sur_macos", lambda: True)
+    monkeypatch.setattr(browser_runtime, "_binary_runs", lambda path: path == app_browser)
+    monkeypatch.setattr(browser_runtime, "macos_app_browsers", lambda: [app_browser])
+
+    assert str(binary) != app_browser
+    assert browser_runtime.chromium_executable() == app_browser
+
+
+def test_old_macos_keeps_a_staged_build_that_does_launch(homes, monkeypatch):
+    binary, _ = _fake_pm_chromium(homes / "tools")
+    monkeypatch.setattr(browser_runtime, "pre_big_sur_macos", lambda: True)
+    monkeypatch.setattr(browser_runtime, "_binary_runs", lambda path: True)
+    monkeypatch.setattr(browser_runtime, "macos_app_browsers", lambda: ["/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"])
+
+    assert browser_runtime.chromium_executable() == str(binary)
+
+
+def test_old_macos_falls_back_to_the_staged_path_when_nothing_runs(homes, monkeypatch):
+    """A present-but-broken staged binary is still reported: the launcher's failure names a real path."""
+    binary, _ = _fake_pm_chromium(homes / "tools")
+    monkeypatch.setattr(browser_runtime, "pre_big_sur_macos", lambda: True)
+    monkeypatch.setattr(browser_runtime, "_binary_runs", lambda path: False)
+    monkeypatch.setattr(browser_runtime, "macos_app_browsers", lambda: [])
+
+    assert browser_runtime.chromium_executable() == str(binary)
+
+
+def test_old_macos_hint_names_the_floor_and_the_way_out(homes, monkeypatch):
+    from hermes_platform.host import runtime
+
+    monkeypatch.setattr(browser_runtime, "pre_big_sur_macos", lambda: True)
+    monkeypatch.setattr(runtime, "is_termux", lambda: False)
+    hint = browser_runtime.chromium_missing_hint()
+
+    assert "macOS 11" in hint
+    assert "Google Chrome" in hint and "browser.executable_path" in hint
+    # The generic advice is exactly what cannot work here.
+    assert "run `hermes pm install chromium`" not in hint
+
+
+def test_binary_runs_probes_and_caches_by_mtime(tmp_path, monkeypatch):
+    calls = []
+
+    class Done:
+        returncode = 0
+
+    def fake_run(argv, **kwargs):
+        calls.append(argv)
+        return Done()
+
+    binary = tmp_path / "chrome"
+    binary.write_text("", encoding="utf-8")
+    monkeypatch.setattr(browser_runtime.subprocess, "run", fake_run)
+
+    assert browser_runtime._binary_runs(str(binary)) is True
+    assert browser_runtime._binary_runs(str(binary)) is True
+    assert calls == [[str(binary), "--version"]]
+
+    binary.write_text("changed", encoding="utf-8")  # a new mtime invalidates the cached verdict
+    os.utime(binary, (0, 0))
+    assert browser_runtime._binary_runs(str(binary)) is True
+    assert len(calls) == 2
+
+
+def test_binary_runs_is_false_when_the_binary_is_gone(tmp_path):
+    assert browser_runtime._binary_runs(str(tmp_path / "absent")) is False
+
