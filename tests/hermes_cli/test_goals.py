@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 from unittest.mock import patch, MagicMock
 
 import pytest
@@ -1375,3 +1376,148 @@ class TestPhaseBToolCall:
         # Only the completed flip survives; pending update is dropped silently.
         assert len(parsed["updates"]) == 1
         assert parsed["updates"][0]["index"] == 0
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Judge reasoning budget (regression: empty completions from reasoning models)
+# ──────────────────────────────────────────────────────────────────────
+
+
+class _BudgetedResponse:
+    """Fake chat-completions response carrying a finish_reason."""
+
+    def __init__(self, message, finish_reason="stop"):
+        self.choices = [SimpleNamespace(message=message, finish_reason=finish_reason)]
+
+
+class TestJudgeReasoningBudget:
+    """A reasoning judge model spends the whole completion budget in the
+    hidden reasoning channel: HTTP 200, ``finish_reason="length"``, empty
+    content and no tool calls. That used to surface as
+    ``judge returned empty response`` / ``judge did not call
+    submit_checklist``. The judge must (a) ask for a low reasoning budget and
+    (b) retry once with a larger token budget when the completion is empty.
+    """
+
+    def test_decompose_retries_with_bigger_budget(self, hermes_home):
+        from hermes_cli import goals
+        from hermes_cli.goals import decompose_goal
+
+        empty = _BudgetedResponse(_FakeMessage(content=""), finish_reason="length")
+        good = _BudgetedResponse(_FakeMessage(tool_calls=[_FakeToolCall(
+            "tc-1", "submit_checklist", {"items": [{"text": "criterion"}]},
+        )]))
+
+        class Client:
+            calls = []
+
+            class chat:
+                class completions:
+                    queue = [empty, good]
+
+                    @classmethod
+                    def create(cls, **kwargs):
+                        Client.calls.append(kwargs)
+                        return cls.queue.pop(0)
+
+        with patch.object(goals, "_get_judge_client", return_value=(Client, "fake-model")):
+            items, err = decompose_goal("build a website")
+
+        assert err is None
+        assert items == [{"text": "criterion"}]
+        assert len(Client.calls) == 2
+        assert Client.calls[0]["max_tokens"] < Client.calls[1]["max_tokens"]
+
+    def test_freeform_retries_with_bigger_budget(self, hermes_home):
+        from hermes_cli import goals
+
+        empty = _BudgetedResponse(_FakeMessage(content=""), finish_reason="length")
+        good = _BudgetedResponse(_FakeMessage(content='{"done": true, "reason": "shipped"}'))
+
+        class Client:
+            calls = []
+
+            class chat:
+                class completions:
+                    queue = [empty, good]
+
+                    @classmethod
+                    def create(cls, **kwargs):
+                        Client.calls.append(kwargs)
+                        return cls.queue.pop(0)
+
+        with patch.object(goals, "_get_judge_client", return_value=(Client, "fake-model")):
+            verdict, reason, parse_failed = goals.judge_goal_freeform("g", "did the work")
+
+        assert verdict == "done"
+        assert parse_failed is False
+        assert len(Client.calls) == 2
+        assert Client.calls[0]["max_tokens"] >= goals.DEFAULT_FREEFORM_JUDGE_MAX_TOKENS
+        assert Client.calls[1]["max_tokens"] > Client.calls[0]["max_tokens"]
+
+    def test_reasoning_hint_sent_by_default(self, hermes_home):
+        from hermes_cli import goals
+
+        msg = _FakeMessage(content='{"done": false, "reason": "more work"}')
+
+        class Client:
+            calls = []
+
+            class chat:
+                class completions:
+                    @classmethod
+                    def create(cls, **kwargs):
+                        Client.calls.append(kwargs)
+                        return _BudgetedResponse(msg)
+
+        with patch.object(goals, "_get_judge_client", return_value=(Client, "fake-model")):
+            goals.judge_goal_freeform("g", "did some work")
+
+        assert Client.calls[0]["extra_body"] == {
+            "reasoning_effort": goals.DEFAULT_JUDGE_REASONING_EFFORT
+        }
+
+    def test_reasoning_hint_config_override(self, hermes_home):
+        from hermes_cli import goals
+
+        (hermes_home / "config.yaml").write_text(
+            "auxiliary:\n  goal_judge:\n    reasoning_effort: medium\n",
+            encoding="utf-8",
+        )
+        assert goals._judge_reasoning_effort() == "medium"
+        assert goals._judge_extra_body() == {"reasoning_effort": "medium"}
+
+        (hermes_home / "config.yaml").write_text(
+            "auxiliary:\n  goal_judge:\n    reasoning_effort: ''\n",
+            encoding="utf-8",
+        )
+        assert goals._judge_reasoning_effort() == ""
+        assert goals._judge_extra_body() == {}
+
+    def test_hint_rejected_is_retried_without_it(self, hermes_home):
+        from hermes_cli import goals
+
+        msg = _FakeMessage(content='{"done": true, "reason": "ok"}')
+
+        class Client:
+            calls = []
+
+            class chat:
+                class completions:
+                    @classmethod
+                    def create(cls, **kwargs):
+                        Client.calls.append(kwargs)
+                        if "extra_body" in kwargs:
+                            raise ValueError(
+                                "400 invalid request: unsupported parameter reasoning_effort"
+                            )
+                        return _BudgetedResponse(msg)
+
+        with patch.object(goals, "_get_judge_client", return_value=(Client, "fake-model")):
+            verdict, _reason, parse_failed = goals.judge_goal_freeform("g", "did the work")
+
+        assert verdict == "done"
+        assert parse_failed is False
+        assert len(Client.calls) == 2
+        assert "extra_body" in Client.calls[0]
+        assert "extra_body" not in Client.calls[1]

@@ -62,6 +62,21 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_MAX_TURNS = 20
 DEFAULT_JUDGE_TIMEOUT = 60.0
+# Reasoning-heavy judge models (mistral-large-4, deepseek-r1, ornith, …) spend
+# the *entire* completion budget in the hidden reasoning channel before they
+# emit a single content token or tool call. The completion then comes back with
+# ``finish_reason="length"``, ``content=""`` and ``tool_calls=None``, which the
+# loop reported as ``judge returned empty response`` / ``judge did not call
+# submit_checklist`` even though the model answered fine. Ask for a small
+# reasoning budget by default; override with
+# ``auxiliary.goal_judge.reasoning_effort`` (empty string disables the hint).
+DEFAULT_JUDGE_REASONING_EFFORT = "low"
+# Freeform verdicts are one short JSON line, but a reasoning model still needs
+# headroom before it can emit it — 200 tokens was consumed purely by thinking.
+DEFAULT_FREEFORM_JUDGE_MAX_TOKENS = 1200
+# Hard ceiling for the "budget was eaten by reasoning" retry, so a chatty
+# model cannot turn one judge call into an unbounded spend.
+_JUDGE_MAX_TOKENS_CEILING = 8000
 # Cap how much of the last response we send to the judge inline. The judge
 # can read the dumped conversation file via read_file if it needs more.
 _JUDGE_RESPONSE_SNIPPET_CHARS = 4000
@@ -953,6 +968,137 @@ def _serialize_assistant_tool_calls(msg: Any) -> List[Dict[str, Any]]:
     return out
 
 
+def _judge_reasoning_effort() -> str:
+    """Reasoning budget hint for judge calls (``""`` disables it).
+
+    Read from ``auxiliary.goal_judge.reasoning_effort``, defaulting to
+    ``low``. Sent as an extra body field so providers/models that do not
+    understand it are free to ignore it.
+    """
+    raw: Any = None
+    try:
+        from hermes_cli.config import load_config
+
+        config = load_config() or {}
+        aux = config.get("auxiliary") or {}
+        task_cfg = aux.get("goal_judge") or {}
+        if isinstance(task_cfg, dict):
+            raw = task_cfg.get("reasoning_effort")
+    except Exception as exc:
+        logger.debug("goal judge: reasoning_effort lookup failed: %s", exc)
+        raw = None
+    if raw is None:
+        return DEFAULT_JUDGE_REASONING_EFFORT
+    if isinstance(raw, bool):
+        return "low" if raw else ""
+    return str(raw).strip()
+
+
+def _judge_extra_body() -> Dict[str, Any]:
+    effort = _judge_reasoning_effort()
+    return {"reasoning_effort": effort} if effort else {}
+
+
+def _judge_completion_is_empty(resp: Any) -> bool:
+    """True when a completion carried neither content nor tool calls.
+
+    This is the signature of a reasoning model that hit ``max_tokens`` while
+    still thinking: the provider reports a perfectly successful HTTP 200, so
+    only inspecting the message reveals there is nothing to parse.
+    """
+    try:
+        msg = resp.choices[0].message
+    except Exception:
+        return False
+    content = getattr(msg, "content", None)
+    tool_calls = getattr(msg, "tool_calls", None)
+    return not (content or "").strip() and not tool_calls
+
+
+def _judge_finish_reason(resp: Any) -> str:
+    try:
+        return str(getattr(resp.choices[0], "finish_reason", "") or "")
+    except Exception:
+        return ""
+
+
+def _judge_create_once(
+    client: Any,
+    *,
+    model: str,
+    messages: List[Dict[str, Any]],
+    timeout: float,
+    max_tokens: int,
+    tools: Optional[List[Dict[str, Any]]] = None,
+    tool_choice: Any = None,
+    use_reasoning_hint: bool = True,
+) -> Any:
+    kwargs: Dict[str, Any] = {
+        "model": model,
+        "messages": messages,
+        "temperature": 0,
+        "max_tokens": max_tokens,
+        "timeout": timeout,
+    }
+    if tools:
+        kwargs["tools"] = tools
+        kwargs["tool_choice"] = tool_choice
+    if use_reasoning_hint:
+        extra = _judge_extra_body()
+        if extra:
+            kwargs["extra_body"] = extra
+    return client.chat.completions.create(**kwargs)
+
+
+def _judge_retry_budget(max_tokens: int) -> int:
+    return min(max(max_tokens * 3, 600), _JUDGE_MAX_TOKENS_CEILING)
+
+
+def _judge_error_mentions_hint(exc: BaseException) -> bool:
+    """True when an error looks like the provider rejecting the
+    ``reasoning_effort`` extra-body field."""
+    msg = str(exc).lower()
+    return any(
+        token in msg
+        for token in ("reasoning", "unsupported", "not supported", "invalid", "400")
+    )
+
+
+def _judge_create(
+    client: Any,
+    *,
+    model: str,
+    messages: List[Dict[str, Any]],
+    timeout: float,
+    max_tokens: int,
+) -> Any:
+    """Tool-free judge call that survives a provider without the
+    ``reasoning_effort`` field."""
+    try:
+        return _judge_create_once(
+            client,
+            model=model,
+            messages=messages,
+            timeout=timeout,
+            max_tokens=max_tokens,
+        )
+    except Exception as exc:
+        if not _judge_extra_body() or not _judge_error_mentions_hint(exc):
+            raise
+        logger.debug(
+            "goal judge: reasoning_effort hint rejected (%s); retrying without it",
+            _truncate(str(exc), 160),
+        )
+        return _judge_create_once(
+            client,
+            model=model,
+            messages=messages,
+            timeout=timeout,
+            max_tokens=max_tokens,
+            use_reasoning_hint=False,
+        )
+
+
 def _call_judge_with_tool_choice(
     client: Any,
     *,
@@ -967,6 +1113,14 @@ def _call_judge_with_tool_choice(
     if the provider rejects ``required`` / a specific function choice.
 
     Returns ``(response, error)``. On success, ``error`` is None.
+
+    Two failure modes are handled here rather than being reported as an
+    unparsable verdict:
+
+    * The provider rejects the reasoning-budget hint (400 on unknown field) —
+      the request is retried without it.
+    * The completion is empty because a reasoning model spent the whole token
+      budget thinking — the request is retried once with a larger budget.
     """
     # First attempt: force the specific tool. Most modern providers
     # support {"type": "function", "function": {"name": "..."}}.
@@ -977,30 +1131,62 @@ def _call_judge_with_tool_choice(
         primary_choice = "required"
 
     attempts: List[Any] = [primary_choice, "required", "auto"]
+    # Only retry the *choice* shape on errors that look like the provider
+    # rejecting tool_choice. Network errors etc. should bail immediately.
+    choice_error_tokens = (
+        "tool_choice", "tool choice", "required", "function call",
+        "unsupported", "not supported", "invalid", "400",
+    )
+    hint_enabled = bool(_judge_extra_body())
     last_err: Optional[str] = None
     for choice in attempts:
-        try:
-            return client.chat.completions.create(
-                model=model,
-                messages=messages,
-                tools=tools,
-                tool_choice=choice,
-                temperature=0,
-                max_tokens=max_tokens,
-                timeout=timeout,
-            ), None
-        except Exception as exc:
-            last_err = f"{type(exc).__name__}: {exc}"
-            # Only retry on errors that look like the provider rejecting the
-            # tool_choice shape. Network errors etc. should bail immediately.
-            msg = str(exc).lower()
-            if not any(token in msg for token in (
-                "tool_choice", "tool choice", "required", "function call",
-                "unsupported", "not supported", "invalid", "400",
-            )):
-                return None, last_err
-            logger.debug("goal judge: tool_choice=%r rejected (%s); falling back", choice, exc)
-            continue
+        for use_hint in ([True, False] if hint_enabled else [False]):
+            try:
+                resp = _judge_create_once(
+                    client,
+                    model=model,
+                    messages=messages,
+                    timeout=timeout,
+                    max_tokens=max_tokens,
+                    tools=tools,
+                    tool_choice=choice,
+                    use_reasoning_hint=use_hint,
+                )
+            except Exception as exc:
+                last_err = f"{type(exc).__name__}: {exc}"
+                msg = str(exc).lower()
+                if use_hint and any(
+                    token in msg
+                    for token in ("reasoning", "unsupported", "not supported", "invalid", "400")
+                ):
+                    logger.debug(
+                        "goal judge: reasoning_effort hint rejected (%s); retrying without it",
+                        _truncate(str(exc), 160),
+                    )
+                    continue
+                if not any(token in msg for token in choice_error_tokens):
+                    return None, last_err
+                logger.debug("goal judge: tool_choice=%r rejected (%s); falling back", choice, exc)
+                break
+            if _judge_completion_is_empty(resp) and max_tokens < _JUDGE_MAX_TOKENS_CEILING:
+                bumped = _judge_retry_budget(max_tokens)
+                logger.info(
+                    "goal judge: empty completion (finish_reason=%r, max_tokens=%d) — "
+                    "retrying with max_tokens=%d",
+                    _judge_finish_reason(resp),
+                    max_tokens,
+                    bumped,
+                )
+                return _call_judge_with_tool_choice(
+                    client,
+                    model=model,
+                    messages=messages,
+                    tools=tools,
+                    forced_tool_name=forced_tool_name,
+                    timeout=timeout,
+                    max_tokens=bumped,
+                )
+            return resp, None
     return None, last_err or "all tool_choice fallbacks failed"
 
 
@@ -1059,7 +1245,9 @@ def decompose_goal(
         items, parse_failed = _parse_decompose_response(content)
         if parse_failed or not items:
             logger.info(
-                "goal decompose: no submit_checklist tool call AND no parseable JSON (raw=%r)",
+                "goal decompose: no submit_checklist tool call AND no parseable JSON "
+                "(finish_reason=%r, raw=%r)",
+                _judge_finish_reason(resp),
                 _truncate(content, 200),
             )
             return [], "decompose: judge did not call submit_checklist"
@@ -1112,25 +1300,57 @@ def judge_goal_freeform(
         response=_truncate(last_response, _JUDGE_RESPONSE_SNIPPET_CHARS),
     )
 
+    judge_messages = [
+        {"role": "system", "content": EVALUATE_SYSTEM_PROMPT_FREEFORM},
+        {"role": "user", "content": prompt},
+    ]
+    max_tokens = DEFAULT_FREEFORM_JUDGE_MAX_TOKENS
     try:
-        resp = client.chat.completions.create(
+        resp = _judge_create(
+            client,
             model=model,
-            messages=[
-                {"role": "system", "content": EVALUATE_SYSTEM_PROMPT_FREEFORM},
-                {"role": "user", "content": prompt},
-            ],
-            temperature=0,
-            max_tokens=200,
+            messages=judge_messages,
             timeout=timeout,
+            max_tokens=max_tokens,
         )
     except Exception as exc:
         logger.info("goal judge: API call failed (%s) — falling through to continue", exc)
         return "continue", f"judge error: {type(exc).__name__}", False
 
+    # A reasoning model can burn the whole budget on hidden reasoning and
+    # return an empty message; retry once with more headroom before declaring
+    # the reply unparsable.
+    if _judge_completion_is_empty(resp) and max_tokens < _JUDGE_MAX_TOKENS_CEILING:
+        bumped = _judge_retry_budget(max_tokens)
+        logger.info(
+            "goal judge (freeform): empty completion (finish_reason=%r, max_tokens=%d) — "
+            "retrying with max_tokens=%d",
+            _judge_finish_reason(resp),
+            max_tokens,
+            bumped,
+        )
+        try:
+            resp = _judge_create(
+                client,
+                model=model,
+                messages=judge_messages,
+                timeout=timeout,
+                max_tokens=bumped,
+            )
+        except Exception as exc:
+            logger.info("goal judge: retry failed (%s) — falling through to continue", exc)
+            return "continue", f"judge error: {type(exc).__name__}", False
+
     try:
         raw = resp.choices[0].message.content or ""
     except Exception:
         raw = ""
+
+    if not raw.strip():
+        logger.info(
+            "goal judge (freeform): judge returned no content (finish_reason=%r)",
+            _judge_finish_reason(resp),
+        )
 
     done, reason, parse_failed = _parse_judge_response(raw)
     verdict = "done" if done else "continue"

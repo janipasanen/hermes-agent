@@ -112,7 +112,21 @@ auxiliary:
     model: google/gemini-3-flash-preview
 ```
 
-The judge call is small (~200 output tokens) and runs once per turn, so a cheap fast model is usually the right call.
+Judge calls are small (~1–2k output tokens including reasoning) and run once per turn, so a cheap fast model is usually the right call.
+
+Reasoning models (mistral-large, deepseek-r1, ornith, …) spend their whole
+completion budget in the hidden reasoning channel before emitting any content
+or tool call, which used to look like `judge returned empty response`. The
+judge therefore asks for a **low reasoning budget by default** and retries once
+with a larger token budget if a completion comes back empty. Override the hint
+per task:
+
+```yaml
+auxiliary:
+  goal_judge:
+    reasoning_effort: low    # none | minimal | low | medium | high; "" disables the hint
+```
+
 
 ## Example walkthrough
 
