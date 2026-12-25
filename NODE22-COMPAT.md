@@ -99,6 +99,38 @@ Tests: `tests/hermes_cli/test_desktop_terminal.py` (10) and
 `tests/hermes_cli/test_web_console.py` (5), run against the installed venv with
 `PYTHONPATH` pointed at this checkout.
 
+## Verified on this host (2026-12-25)
+
+Everything below was executed on this machine, not inferred:
+
+| Surface | Result |
+|---|---|
+| `pnpm install --filter hermes-tui...` | OK (esbuild 0.25.12, lefthook 1.13.0 postinstalls run) |
+| `pnpm --dir ui-tui run build` | OK — dist/entry.js 4.1 MB in 418 ms |
+| `pnpm --dir ui-tui run test` | 272/282 files, 2207/2251 tests pass |
+| `web/` build (Vite 8 + Tailwind 4) | **works** — `vite build` produced hermes_cli/web_dist; the SPA serves and its CHAT tab runs the TUI in a browser terminal |
+| `hermes desktop` | opens a Terminal window running the TUI (Electron skipped) |
+| live install `hermes --tui` | works after `scripts/node22/fix-live-tui-esbuild.sh` (esbuild 0.25.12 override + `npm run build`) |
+
+Two corrections to the first pass of this document, both measured after it was written:
+
+- **The dashboard SPA is not blocked.** Vite 8, Tailwind 4 and its native engine do run
+  here; the earlier "cannot build the SPA" note was wrong. `hermes dashboard` builds
+  `web_dist` and serves the real UI. The Python console (`web_console.py`) remains as a
+  fallback for hosts with no bundle, not as the main path.
+- **The live install needed two packages**: `fastapi` and `ptyprocess` were missing from
+  `~/.hermes/hermes-agent/venv`, which is why the dashboard refused to boot and its chat
+  pane said "Chat could not start: The `ptyprocess` package is missing". Both are now
+  installed there (`uv pip install fastapi ptyprocess`).
+
+### The one binary wall that is real
+
+`esbuild >= 0.26` ships a darwin binary built for macOS 12 and dies on 10.15 with
+`Symbol not found: _SecTrustCopyCertificateChain`. That single pin explains every failure
+seen in this session: the pnpm workspace (fixed with a pnpm override), the live install's
+`npm install` (fixed by `scripts/node22/fix-live-tui-esbuild.sh`), and anything else that
+pulls `tsx` transitively. `lefthook >= 1.13.4` has the same problem; `1.13.0` runs.
+
 ## Still unsupported on this host
 
 - `apps/desktop`: Electron requires macOS 11+. Not a gap any more: `hermes desktop`
