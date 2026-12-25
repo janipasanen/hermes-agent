@@ -21,6 +21,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Sequence
 
@@ -31,6 +32,13 @@ _SUPPORTED_TERMINALS = (
 )
 
 _TITLE = "Hermes"
+
+# Terminal's scripting dictionary returns ``size`` (font points) read-only, so font size is not
+# something this module can set; the profile and the window's bounds are. Defaults: the dark
+# "Pro" profile if Terminal has it, and a window wide enough for the TUI's panes.
+_DEFAULT_PROFILE = "Pro"
+_DEFAULT_BOUNDS = (100, 80, 1120, 800)
+
 
 
 def electron_unsupported_reason(host_platform: str | None = None,
@@ -83,39 +91,145 @@ def shell_command(argv: Sequence[str], cwd: str | Path | None = None,
     return " && ".join(parts)
 
 
-def applescript(command: str, flavour: str) -> str:
+def appearance() -> tuple[str | None, tuple[int, int, int, int] | None]:
+    """``(profile, bounds)`` for the Terminal window, from ``desktop.terminal`` if configured.
+
+    The defaults only apply on macOS; a host without Terminal.app never reaches this. Both values
+    are config, not constants, so an operator can pick another profile or a bigger window in
+    config.yaml (`desktop.terminal.profile`, `desktop.terminal.bounds: [l, t, r, b]`).
+    """
+    profile: str | None = _DEFAULT_PROFILE
+    bounds: tuple[int, int, int, int] | None = _DEFAULT_BOUNDS
+    try:
+        from hermes_cli.config import cfg_get, load_config_readonly
+
+        config = load_config_readonly()
+        configured = cfg_get(config, "desktop", "terminal", "profile", default=None)
+        if isinstance(configured, str):
+            profile = configured.strip() or None
+        raw = cfg_get(config, "desktop", "terminal", "bounds", default=None)
+        if isinstance(raw, (list, tuple)) and len(raw) == 4 and all(isinstance(v, int) for v in raw):
+            bounds = (raw[0], raw[1], raw[2], raw[3])
+        elif raw is False:
+            bounds = None
+    except Exception:  # an unreadable config must not cost the operator the window
+        pass
+    return profile, bounds
+
+
+def applescript(command: str, flavour: str, profile: str | None = None,
+                bounds: Sequence[int] | None = None) -> str:
     """AppleScript that opens a new window running ``command``.
 
     ``do script`` / iTerm's ``command`` already hand the string to a login shell, so the
     command goes in as-is: wrapping it in ``sh -c '...'`` broke every command that
     carries a quote of its own (the window title printf does), because the inner quote
     closed the wrapper.
+
+    ``profile`` picks an existing Terminal settings set (``Pro`` by default); a name this
+    Terminal does not have is skipped rather than failing the launch. Font size is not
+    scriptable — Terminal reports ``size`` read-only — so the window's bounds carry the
+    appearance instead.
     """
     escaped = command.replace("\\", "\\\\").replace('"', '\\"')
     if flavour == "iterm":
-        return (
+        script = (
             'tell application "iTerm"\n'
             f'  create window with default profile command "{escaped}"\n'
             "  activate\n"
             "end tell"
         )
+        return script
+    lines = ['tell application "Terminal"', f'  do script "{escaped}"']
+    if profile:
+        safe = profile.replace('"', '\\"')
+        lines += [
+            "  try",
+            f'    set current settings of front window to settings set "{safe}"',
+            "  end try",
+        ]
+    if bounds:
+        left, top, right, bottom = bounds
+        lines += ["  try",
+                  f"    set bounds of front window to {{{left}, {top}, {right}, {bottom}}}",
+                  "  end try"]
+    lines += ["  activate", "end tell"]
+    return "\n".join(lines)
+
+
+
+def launch_script(argv: Sequence[str], cwd: str | Path | None = None,
+                  env: dict[str, str] | None = None) -> str:
+    """The ``.command`` file the bundle opens: one shell script that execs the TUI."""
+    lines = ["#!/bin/sh"]
+    if env:
+        for key, value in sorted(env.items()):
+            lines.append(f"export {key}={shlex.quote(value)}")
+    if cwd:
+        lines.append(f"cd {shlex.quote(str(cwd))} || exit 1")
+    lines.append("exec " + " ".join(shlex.quote(part) for part in argv))
+    return "\n".join(lines) + "\n"
+
+
+def app_bundle_source(command_path: str | Path) -> str:
+    """AppleScript-compiled application source that hands the launcher to Terminal.
+
+    The applet opens ``command_path`` (a ``.command`` inside its own bundle) instead of
+    driving Terminal with ``do script``: an applet launched by Finder has no Automation
+    grant for Terminal, so ``do script`` fails silently and the window never appears. The
+    ``open -a Terminal`` route needs no permission at all.
+    """
     return (
-        'tell application "Terminal"\n'
-        f'  do script "{escaped}"\n'
-        "  activate\n"
-        "end tell"
+        "on run\n"
+        f'\tdo shell script "open -a Terminal " & quoted form of "{command_path}"\n'
+        "end run\n"
     )
+
+
+def install_app_bundle(destination: str | Path | None = None, cwd: str | Path | None = None,
+                       env: dict[str, str] | None = None, dry_run: bool = False) -> Path:
+    """Compile ``Hermes.app`` into ``~/Applications`` (or ``destination``). Returns its path.
+
+    The bundle embeds the absolute TUI command and working directory, so re-running this is
+    how you re-point it after moving a checkout.
+    """
+    target = Path(destination) if destination else Path.home() / "Applications" / "Hermes.app"
+    command_path = target / "Contents" / "Resources" / "hermes-launch.command"
+    script = launch_script(tui_command(), cwd=cwd or os.getcwd(), env=env)
+    source = app_bundle_source(command_path)
+    if dry_run:
+        print(f"osacompile -o {target} <<'APPLESCRIPT'\n{source}APPLESCRIPT")
+        print(f"--- {command_path}\n{script}", end="")
+        return target
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory() as scratch:
+        source_file = Path(scratch) / "hermes.applescript"
+        source_file.write_text(source, encoding="utf-8")
+        if target.exists():
+            shutil.rmtree(target)
+        result = subprocess.run(["osacompile", "-o", str(target), str(source_file)],
+                                capture_output=True, text=True)
+        if result.returncode != 0:
+            raise RuntimeError(f"osacompile failed: {result.stderr.strip() or 'unknown error'}")
+    command_path.parent.mkdir(parents=True, exist_ok=True)
+    command_path.write_text(script, encoding="utf-8")
+    command_path.chmod(0o755)
+    return target
 
 
 def launch(argv: Sequence[str] | None = None, cwd: str | Path | None = None,
            env: dict[str, str] | None = None, dry_run: bool = False) -> int:
     """Open the TUI in a terminal window. Returns a process exit code."""
     command = shell_command(argv or tui_command(), cwd=cwd or os.getcwd(), env=env)
+    profile, bounds = appearance()
     if dry_run:
         print(command)
+        print("---")
+        print(applescript(command, "terminal", profile=profile, bounds=bounds))
         return 0
     application, flavour = _terminal_backend()
-    script = applescript(command, flavour)
+    script = applescript(command, flavour, profile=profile if flavour == "terminal" else None,
+                         bounds=bounds)
     result = subprocess.run(["osascript", "-e", script], capture_output=True, text=True)
     if result.returncode != 0:
         sys.stderr.write(
@@ -138,4 +252,13 @@ def run_from_desktop_command(args: object) -> int:
     profile = getattr(args, "profile", None)
     if profile:
         env["HERMES_PROFILE"] = str(profile)
+    if getattr(args, "install_app", False):
+        try:
+            path = install_app_bundle(cwd=os.getcwd(), env=env or None, dry_run=dry_run)
+        except (RuntimeError, OSError) as exc:
+            sys.stderr.write(f"Could not create the application bundle: {exc}\n"
+                             "The terminal launcher still works: hermes desktop\n")
+            return 1
+        print(f"Created {path} — double-click it to open Hermes (no Electron).")
+        return 0
     return launch(argv=tui_command(), cwd=os.getcwd(), env=env or None, dry_run=dry_run)

@@ -7,6 +7,7 @@ the TUI to the operator's terminal emulator with AppleScript.
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import sys
@@ -99,3 +100,128 @@ def test_generated_applescript_compiles(tmp_path: Path) -> None:
 
     assert result.returncode == 0, result.stderr
     assert (tmp_path / "launch.scpt").exists()
+
+
+# --- appearance: a window that looks like an app ------------------------------------
+
+def test_appearance_defaults_to_a_dark_profile_and_a_wide_window(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    (tmp_path / "home").mkdir()
+
+    profile, bounds = desktop_terminal.appearance()
+
+    assert profile == "Pro"
+    assert bounds == desktop_terminal._DEFAULT_BOUNDS
+
+
+def test_appearance_reads_the_config(monkeypatch, tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / "config.yaml").write_text(
+        "desktop:\n  terminal:\n    profile: Homebrew\n    bounds: [10, 20, 810, 620]\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HERMES_HOME", str(home))
+
+    assert desktop_terminal.appearance() == ("Homebrew", (10, 20, 810, 620))
+
+
+def test_appearance_can_turn_the_layout_off(monkeypatch, tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / "config.yaml").write_text(
+        "desktop:\n  terminal:\n    profile: ''\n    bounds: false\n", encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(home))
+
+    assert desktop_terminal.appearance() == (None, None)
+
+
+def test_applescript_applies_profile_and_bounds_without_failing_the_launch() -> None:
+    script = desktop_terminal.applescript("echo hi", "terminal", profile="Pro",
+                                         bounds=(100, 80, 1120, 800))
+
+    # Both are guesses about this Terminal's dictionary; neither may abort the window.
+    assert script.count("\n  try") == 2 and script.count("\n  end try") == 2
+    assert 'settings set "Pro"' in script
+    assert "set bounds of front window to {100, 80, 1120, 800}" in script
+
+
+def test_a_profile_name_with_a_quote_cannot_break_the_script() -> None:
+    script = desktop_terminal.applescript("echo hi", "terminal", profile='We"ird')
+
+    line = next(entry for entry in script.splitlines() if "settings set" in entry)
+    # One AppleScript string: the name's own quote is escaped, so the literal cannot end early.
+    assert line.count('"') == 3 and '\\"ird' in line
+
+
+def test_iterm_gets_no_terminal_profile(monkeypatch) -> None:
+    monkeypatch.setattr(desktop_terminal, "_terminal_backend", lambda: ("iTerm", "iterm"))
+    monkeypatch.setattr(desktop_terminal.subprocess, "run",
+                        lambda *a, **k: type("R", (), {"returncode": 0, "stderr": ""})())
+    captured: list[str] = []
+    real = desktop_terminal.applescript
+    monkeypatch.setattr(desktop_terminal, "applescript",
+                        lambda command, flavour, **kw: captured.append(flavour) or real(command, flavour))
+
+    assert desktop_terminal.launch(argv=["/bin/echo", "x"], cwd="/tmp") == 0
+    assert captured == ["iterm"]
+
+
+# --- the app bundle: a double-clickable launcher ------------------------------------
+
+def test_launch_script_cds_exports_and_execs_the_tui() -> None:
+    script = desktop_terminal.launch_script(
+        ["/usr/local/bin/hermes", "--tui"], cwd="/tmp/with space", env={"HERMES_PROFILE": "work"})
+
+    assert script.startswith("#!/bin/sh\n")
+    assert "export HERMES_PROFILE=work" in script
+    assert "cd '/tmp/with space' || exit 1" in script
+    assert script.rstrip().endswith("exec /usr/local/bin/hermes --tui")
+
+
+def test_app_bundle_source_opens_the_command_file_without_automation() -> None:
+    source = desktop_terminal.app_bundle_source("/Users/x/Applications/Hermes.app/Contents/Resources/hermes-launch.command")
+
+    assert source.startswith("on run")
+    assert 'do shell script "open -a Terminal " & quoted form of ' in source
+    assert "hermes-launch.command" in source
+    # `do script` needs an Automation grant the Finder-launched applet does not have: it
+    # failed silently there, so the bundle must not call it.
+    assert "do script" not in source
+
+
+def test_install_app_bundle_dry_run_names_both_halves(tmp_path: Path, capsys) -> None:
+    target = tmp_path / "Applications" / "Hermes.app"
+
+    returned = desktop_terminal.install_app_bundle(destination=target, cwd="/tmp", dry_run=True)
+
+    assert returned == target
+    out = capsys.readouterr().out
+    assert "osacompile -o" in out and str(target) in out
+    assert "hermes-launch.command" in out and "exec" in out
+    assert not target.exists()
+
+
+@pytest.mark.platforms("macos")
+def test_install_app_bundle_compiles_a_real_bundle(tmp_path: Path) -> None:
+    if shutil.which("osacompile") is None:
+        pytest.skip("osacompile is not installed")
+
+    target = desktop_terminal.install_app_bundle(destination=tmp_path / "Hermes.app", cwd="/tmp")
+
+    assert (target / "Contents" / "MacOS" / "applet").exists()
+    assert (target / "Contents" / "Info.plist").exists()
+    launcher = target / "Contents" / "Resources" / "hermes-launch.command"
+    assert launcher.exists() and os.access(launcher, os.X_OK)
+    assert "exec " in launcher.read_text(encoding="utf-8")
+
+
+def test_desktop_command_install_app_builds_the_bundle_and_exits(monkeypatch, tmp_path: Path, capsys) -> None:
+    built: list[Path] = []
+    monkeypatch.setattr(desktop_terminal, "install_app_bundle",
+                        lambda **kw: built.append(kw.get("destination") or tmp_path / "Hermes.app") or (tmp_path / "Hermes.app"))
+    args = type("Args", (), {"install_app": True, "print_command": False, "profile": None})()
+
+    assert desktop_terminal.run_from_desktop_command(args) == 0
+    assert built, "the bundle was not built"
+    assert "double-click" in capsys.readouterr().out

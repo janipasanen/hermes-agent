@@ -64,4 +64,12 @@ def build_gui_parser(subparsers, *, cmd_gui: Callable) -> None:
         action="store_true",
         help="Close the preview pane and exit its fullscreen (out-of-band escape hatch when the pane captured all input)",
     )
+    gui_parser.add_argument(
+        "--print-command", action="store_true",
+        help="On a host where Electron cannot run, print the TUI launch command and the "
+             "AppleScript instead of opening a window")
+    gui_parser.add_argument(
+        "--install-app", action="store_true",
+        help="On a host where Electron cannot run, compile ~/Applications/Hermes.app — a "
+             "double-clickable launcher for the TUI — and exit. No Electron, no build.")
     gui_parser.set_defaults(func=cmd_gui)

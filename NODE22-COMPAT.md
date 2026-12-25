@@ -110,6 +110,7 @@ Everything below was executed on this machine, not inferred:
 | `pnpm --dir ui-tui run test` | 272/282 files, 2207/2251 tests pass |
 | `web/` build (Vite 8 + Tailwind 4) | **works** — `vite build` produced hermes_cli/web_dist; the SPA serves and its CHAT tab runs the TUI in a browser terminal |
 | `hermes desktop` | opens a Terminal window running the TUI (Electron skipped) |
+| `hermes desktop --install-app` | compiles `~/Applications/Hermes.app` — double-click opens the TUI; verified end to end (the applet's python3 renders the TUI in Terminal) |
 | live install `hermes --tui` | works after `scripts/node22/fix-live-tui-esbuild.sh` (esbuild 0.25.12 override + `npm run build`) |
 
 Two corrections to the first pass of this document, both measured after it was written:
@@ -206,7 +207,9 @@ Tests: `tests/hermes_cli/test_browser_runtime.py` — 16 passed, 1 skipped (the 
 ## Still unsupported on this host
 
 - `apps/desktop`: Electron requires macOS 11+. Not a gap any more: `hermes desktop`
-  routes to the TUI launcher above. The Electron app itself stays unbuildable here.
+  routes to the TUI launcher above, and `hermes desktop --install-app` gives a
+  double-clickable `Hermes.app` that does the same. The Electron app itself stays
+  unbuildable here — and is not needed.
 - `apps/docs`: own npm lockfile (excluded from the pnpm workspace) and its scripts
   use `import.meta.main`, which is Node 24+. Docs are not needed to run Hermes.
 - `tests-js/`: still pinned to Vite 8 / Vitest 4. The `web/` SPA disproved the assumption
@@ -215,6 +218,25 @@ Tests: `tests/hermes_cli/test_browser_runtime.py` — 16 passed, 1 skipped (the 
 - `quickjs-ng` (computer_use's JS plans) publishes no darwin-x64 wheel; the gate also
   requires `platform_machine == arm64` on macOS, so `computer_use` stays off on this Intel
   host by upstream design.
+
+## The desktop surface without Electron
+
+`hermes desktop` never reaches Electron on this host, so the surface is the TUI in a real
+window. Three details that were measured, not assumed:
+
+- **Appearance is config, not constants.** `desktop.terminal.profile` (default `Pro`, the
+  dark Terminal profile) and `desktop.terminal.bounds: [l, t, r, b]` (default
+  `[100, 80, 1120, 800]`) drive the window; a profile Terminal does not have is skipped
+  rather than failing the launch. Font size is **not** scriptable — Terminal reports
+  `size` read-only on both a window and a settings set — so the geometry carries the look.
+- **`do script` needs no `sh -c` wrapper** — a wrapper broke on the title `printf`'s own
+  quotes (`zsh: no such file or directory: Hermes`).
+- **An applet launched by Finder cannot use `do script`.** It has no Automation grant for
+  Terminal, so the call fails silently and no window appears. The bundle therefore carries
+  `Contents/Resources/hermes-launch.command` and the applet runs
+  `do shell script "open -a Terminal " & quoted form of …`, which needs no permission.
+  Verified by double-clicking the built bundle: Terminal opened and its `processes`
+  listed `python3` running the TUI.
 
 
 ## Branch convention
