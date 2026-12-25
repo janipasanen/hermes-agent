@@ -131,16 +131,91 @@ seen in this session: the pnpm workspace (fixed with a pnpm override), the live 
 `npm install` (fixed by `scripts/node22/fix-live-tui-esbuild.sh`), and anything else that
 pulls `tsx` transitively. `lefthook >= 1.13.4` has the same problem; `1.13.0` runs.
 
+## The Python interpreter is the other half of the problem
+
+Two Hermes generations are on this machine, and they are not the same program:
+
+| Checkout | Version | Venv |
+|---|---|---|
+| `~/.hermes/hermes-agent` (the live install that serves this shell) | **0.13.0** | Python 3.11.10, 88 packages |
+| `~/Developer/hermes-node22` (this branch, upstream main) | **1.0.6** | built by `scripts/node22/venv314.sh` → `.venv314`, Python 3.14.5 |
+
+In 1.0.6, `pyproject.toml` gates a large part of the *core* dependency set behind
+`python_version >= '3.14'` — `browser-harness`, `websockets`, `fastapi`, `pathspec` and
+`quickjs-ng` among them. An environment built on Python 3.11 skips every one of them, and
+that is exactly what an 11-era venv does. The visible cost:
+
+| Symptom | Cause |
+|---|---|
+| `browser`, `browser-cdp`, `browser-use` toolsets ⚠ "system dependency not met" | `browser_harness` never installed (3.14-gated) |
+| dashboard refused to boot; chat said "`ptyprocess` is missing" | `fastapi` not installed (3.14-gated), `ptyprocess` missing |
+| `pathspec`, `quickjs` absent | same gate |
+
+Python 3.14 *does* run on Catalina, so the fix is an interpreter rather than a port:
+
+```
+uv python install 3.14      -> CPython 3.14.5 (macos-x86_64-none), 24.7 MiB, 5.4 s
+python3.14 -c 'import ssl'  -> 3.14.5 | ssl 3.5.6 | macOS 10.15.8
+```
+
+```bash
+scripts/node22/venv314.sh                 # builds <checkout>/.venv314 and verifies the gated imports
+.venv314/bin/hermes --version
+```
+
+It never touches the live install. **Rebuilding 0.13.0's venv on 3.14 does not help**: that
+generation has no `browser-harness` dependency at all (no `hermes_cli/browser_runtime.py`
+either — the browser stack was rewritten for 1.0.x), so the work belongs to this branch, not
+to the live tree. That experiment was run and rolled back; the 3.11 venv is intact.
+
+`chromium_missing_hint()`'s older advice — `hermes pm install chromium` — cannot work here
+either: that package is Chrome for Testing, whose macOS floor is 11. See below.
+
+
+## Browser automation on this host
+
+Chrome for Testing (the build `pm install chromium` stages, and the one the Docker image
+bakes — currently Chrome 149) is built for macOS 11+: on 10.15 it dies in dyld with
+`Library not loaded: /System/Library/Frameworks/AVFAudio.framework` before CDP ever
+listens. The Playwright cache on this machine (`chromium-1228`) has the same defect.
+
+What does run is the host's own **Google Chrome 128.0.6613.138** — the last milestone that
+supports Catalina. `hermes_cli/browser_runtime.py` therefore, on a macOS below 11 only:
+
+1. probes a staged binary with `--version` (result cached per path + mtime) and keeps it if
+   it actually launches;
+2. otherwise falls back to an installed browser application — `/Applications/Google Chrome.app`,
+   then Chromium, Edge, Brave, Vivaldi, in that order, resolved through each bundle's
+   `CFBundleExecutable`;
+3. and `chromium_missing_hint()` names the macOS floor instead of suggesting a package
+   that cannot work.
+
+Every other host keeps the resolution order unchanged.
+
+Verified end to end on 10.15.8 with a Python 3.14 venv:
+
+- `chromium_executable()` → `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome`
+- `launch_chromium()` + CDP: navigated a `data:` page, read back title, DOM text and UA
+  (`HeadlessChrome/128.0.0.0`)
+- the real tool: `browser_exec(...)` → `exit_code 0`, `HEADING: Catalina`,
+  `UA: … HeadlessChrome/128.0.0.0 …`
+- `hermes doctor`: `✓ Chromium (/Applications/Google Chrome.app/Contents/MacOS/Google Chrome)`
+
+Tests: `tests/hermes_cli/test_browser_runtime.py` — 16 passed, 1 skipped (the Windows case).
+
 ## Still unsupported on this host
 
 - `apps/desktop`: Electron requires macOS 11+. Not a gap any more: `hermes desktop`
   routes to the TUI launcher above. The Electron app itself stays unbuildable here.
-- `web/` (dashboard SPA): pinned to Vite 8 + Tailwind 4 + `@rolldown/plugin-babel`;
-  Vite 8 needs `rolldown`/`lightningcss` native binaries. The Python console above is
-  the working surface here; porting the SPA to Vite 6 is optional follow-up work.
 - `apps/docs`: own npm lockfile (excluded from the pnpm workspace) and its scripts
   use `import.meta.main`, which is Node 24+. Docs are not needed to run Hermes.
-- `tests-js/`: still pinned to Vite 8 / Vitest 4; downgrade pending.
+- `tests-js/`: still pinned to Vite 8 / Vitest 4. The `web/` SPA disproved the assumption
+  that Vite 8 is blocked here, so this pin is probably unnecessary — the suite still owes
+  a run on this host.
+- `quickjs-ng` (computer_use's JS plans) publishes no darwin-x64 wheel; the gate also
+  requires `platform_machine == arm64` on macOS, so `computer_use` stays off on this Intel
+  host by upstream design.
+
 
 ## Branch convention
 

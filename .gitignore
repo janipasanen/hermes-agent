@@ -361,3 +361,6 @@ infografico/
 /pm/.lock.json.lock
 
 apps/desktop/.dist-build*
+
+# the Python 3.14 dev environment scripts/node22/venv314.sh builds
+.venv314/
