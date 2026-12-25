@@ -203,6 +203,16 @@ def mount_spa(application: FastAPI):
         try:
             html = (web_dist() / "index.html").read_text(encoding="utf-8-sig")
         except OSError:
+            # No JS bundle. On hosts that cannot build one (macOS 10.15: Node 26, Vite 8 and
+            # Tailwind's native engine all refuse to run) serve the server-rendered console
+            # instead of a dead end: same /api/pty endpoint, vendored xterm.js, no build step.
+            from hermes_cli import web_console
+
+            if web_console.enabled(application):
+                from hermes_cli.webapp_page_policy import page_headers
+
+                html = web_console.page_html(prefix)
+                return HTMLResponse(html, headers=page_headers(request, html, _NO_STORE))
             # Partial build / wiped dist / permissions: same JSON 404 as a fully-missing dist. The
             # Webapp's bundle is built by `hermes webapp`, not by the dashboard's web project.
             webapp = getattr(application.state, "ui_surface", "dashboard") == "webapp"
@@ -310,7 +320,11 @@ def mount_spa(application: FastAPI):
         await asset_files[directory](scope, receive, send)
 
     from hermes_cli.webapp_previews import mount_preview_assets
+    from hermes_cli import web_console
+
     mount_preview_assets(application)
+    # Registered before the SPA catch-all: on a host without a bundle this is the UI.
+    web_console.mount(application)
     application.mount("/assets", serve_assets, name="assets")
 
     @application.get("/{full_path:path}")

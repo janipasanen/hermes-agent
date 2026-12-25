@@ -73,13 +73,39 @@ not affect the app.
   fake-timer/ordering differences between vitest 3 and 4, needs a per-test look.
   These must be triaged before calling the branch green.
 
+## Native paths for the two blocked surfaces (no Electron, no JS build)
+
+Both surfaces exist here — written for this host instead of blocked:
+
+**`hermes desktop` / `hermes gui`** — Electron 23+ requires macOS 11, so
+`hermes_cli/desktop_terminal.py` takes over: it detects the unsupported OS, refuses to
+build an Electron renderer nothing can display, and opens the TUI in the operator's
+terminal emulator (iTerm2 if installed, else Terminal.app) via AppleScript, pinned to the
+same profile and working directory. `HERMES_DESKTOP_FORCE_ELECTRON=1` restores the old
+path; `HERMES_DESKTOP_DRY_RUN=1` prints the command instead of opening a window.
+Verified on this host: a real Terminal window opened and the TUI came up.
+
+**`hermes dashboard`** — the React SPA cannot be built here (Vite 8 + Tailwind 4 native
+engine), so `hermes_cli/web_console.py` serves a server-rendered replacement when
+`web_dist` is missing: one page plus a vendored xterm.js (MIT, `web_console_assets/`)
+attached to the same `/api/pty` WebSocket the SPA uses. The TUI is still the app — the
+browser is only a terminal, and the token still comes from the launch link, never from
+the HTML. Disable with `web.python_console: false` or `HERMES_PYTHON_CONSOLE=0`.
+
+This host's Python install ships starlette without fastapi, so the console mounts through
+`router.add_route` rather than FastAPI's `@app.get` shortcut.
+
+Tests: `tests/hermes_cli/test_desktop_terminal.py` (10) and
+`tests/hermes_cli/test_web_console.py` (5), run against the installed venv with
+`PYTHONPATH` pointed at this checkout.
+
 ## Still unsupported on this host
 
-- `apps/desktop`: Electron requires macOS 11+; no version of Electron runs on
-  Catalina. Out of scope permanently on this machine.
-- `web/` (dashboard): pinned to Vite 8 + Tailwind 4 + `@rolldown/plugin-babel`;
-  Vite 8 needs `rolldown`/`lightningcss` native binaries. Needs the same treatment
-  as `ui-tui` (Vite 6, drop the rolldown babel plugin) before it can install here.
+- `apps/desktop`: Electron requires macOS 11+. Not a gap any more: `hermes desktop`
+  routes to the TUI launcher above. The Electron app itself stays unbuildable here.
+- `web/` (dashboard SPA): pinned to Vite 8 + Tailwind 4 + `@rolldown/plugin-babel`;
+  Vite 8 needs `rolldown`/`lightningcss` native binaries. The Python console above is
+  the working surface here; porting the SPA to Vite 6 is optional follow-up work.
 - `apps/docs`: own npm lockfile (excluded from the pnpm workspace) and its scripts
   use `import.meta.main`, which is Node 24+. Docs are not needed to run Hermes.
 - `tests-js/`: still pinned to Vite 8 / Vitest 4; downgrade pending.

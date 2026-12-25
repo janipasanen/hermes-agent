@@ -1696,6 +1696,16 @@ def _run_desktop_one_shot(args: argparse.Namespace, desktop_dir: Path, *, bundle
 
 def cmd_gui(args: argparse.Namespace):
     """Build and launch the native Electron desktop GUI."""
+    # Electron 23+ requires macOS 11; on an older host no rebuild can help, and the
+    # desktop surface (a chat window) is what the TUI already is. Hand the TUI to the
+    # terminal emulator instead of failing after an unusable build.
+    from hermes_cli.desktop_terminal import electron_unsupported_reason, run_from_desktop_command
+
+    unsupported = electron_unsupported_reason()
+    if unsupported and not os.environ.get("HERMES_DESKTOP_FORCE_ELECTRON"):
+        print(unsupported)
+        return run_from_desktop_command(args)
+
     from hermes_cli.main import PROJECT_ROOT
     from hermes_cli.source_build import prepare_source_dependencies, source_build_env
     desktop_dir = PROJECT_ROOT / "apps" / "desktop"
