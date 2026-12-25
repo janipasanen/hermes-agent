@@ -37,10 +37,11 @@
     "@types/node": "22.20.7",
     "@types/react": "19.3.3",
     "chalk": "5.6.2",
-    "esbuild": "0.28.2",
+    "esbuild": "0.25.12",
     "strip-ansi": "7.2.0",
-    "tsx": "4.23.15",
+    "tsx": "4.20.3",
     "typescript": "6.0.3",
-    "vitest": "4.1.12"
+    "vite": "6.3.7",
+    "vitest": "3.2.7"
   }
 }
