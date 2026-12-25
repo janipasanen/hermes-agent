@@ -82,7 +82,7 @@ step "the desktop surface (dry run: nothing is launched or written)"
   || bad "hermes desktop did not produce a launch plan"
 
 step "unit tests for the adapted pieces"
-"$PY" -m pytest -q tests/hermes_cli/test_browser_runtime.py tests/hermes_cli/test_desktop_terminal.py \
+HERMES_PYTHON="$PY" bash scripts/run_tests.sh -q tests/hermes_cli/test_browser_runtime.py tests/hermes_cli/test_desktop_terminal.py \
   && ok "browser + desktop suites" || bad "test suite failed"
 
 step "verdict"

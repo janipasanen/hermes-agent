@@ -73,6 +73,16 @@ that works on this host.
 
 ## How to run it here
 
+The installed `hermes` command should point to the checkout's generated launcher
+at `.hermes/bin/hermes`. Hermes PM selects its Python environment. Build and verify
+the replacement before switching the command or moving the previous checkout.
+An editable Python environment and its entry-point scripts contain absolute paths.
+If the checkout moves, rebuild or reselect the environment at the final path.
+
+On macOS 10.15, `hermes --tui` checks that the selected Node 22 or newer binary
+can start. If the check fails, chat opens in the classic Python CLI with the
+same profile and chat arguments. `hermes --cli` selects that interface directly.
+
 ```bash
 cd ~/Developer/hermes-node22
 bash scripts/node22/venv314.sh          # once: Python 3.14.5 venv in .venv314

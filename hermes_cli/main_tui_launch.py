@@ -8,6 +8,7 @@ import logging
 import contextlib
 import json
 import os
+import platform
 import shutil
 import subprocess
 import sys
@@ -145,6 +146,26 @@ def _tui_node_bin(bin: str) -> str:
         )
         sys.exit(1)
     return path
+
+
+def _tui_node_can_run_on_catalina() -> bool:
+    """Check the selected Node before handing chat over to the Catalina TUI."""
+    if sys.platform != "darwin" or not platform.mac_ver()[0].startswith("10.15."):
+        return True
+
+    from pm import env_for
+
+    node = os.environ.get("HERMES_NODE") or shutil.which("node", path=env_for("node")["PATH"])
+    if not node:
+        return False
+    try:
+        version = subprocess.check_output(
+            [node, "--expose-gc", "--version"], stderr=subprocess.DEVNULL, timeout=5,
+        )
+        major = version.strip().removeprefix(b"v").split(b".", 1)[0]
+        return int(major) >= 22
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
 
 
 def _make_tui_argv(tui_dir: Path, tui_dev: bool, notices: Optional[list] = None) -> tuple[list[str], Path]:

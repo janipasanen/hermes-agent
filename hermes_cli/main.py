@@ -692,6 +692,7 @@ from hermes_cli.main_tui_launch import (
     _refuse_unforwarded_tui_flags,
     _resolve_use_tui,
     _sync_bundled_skills_quietly,
+    _tui_node_can_run_on_catalina,
 )
 
 
@@ -1405,6 +1406,9 @@ def cmd_chat(args):
     use_tui = _resolve_use_tui(args)
     if use_tui:
         _refuse_unforwarded_tui_flags(args)
+        if not _tui_node_can_run_on_catalina():
+            print("Node.js 22+ could not start. Continuing in the Python CLI.", file=sys.stderr)
+            use_tui = False
 
     _resolve_chat_session_args(args, use_tui)
 
