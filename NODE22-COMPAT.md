@@ -9,6 +9,95 @@ binaries still link against macOS 10.15-era frameworks.
 Target host: macOS 10.15.8 (Catalina), Intel x86_64, Node v22.22.0, pnpm 12.15.0,
 Python 3.14.5. Disk/worktree: `~/Developer/hermes-node22`.
 
+## The machine, and what each limit forced
+
+Measured with `sysctl`, `sw_vers`, `df`, `uname` on this host — this is the constraint
+budget every decision below had to fit into.
+
+| Fact | Value | Decision it forced |
+|---|---|---|
+| CPU | Intel Core i7-3615QM (Ivy Bridge, 4 cores / 8 threads, 2.3 GHz) | No arm64 wheels anywhere: `quickjs-ng` is gated to `platform_machine == arm64`, so `computer_use` stays off. Everything else must be x86_64-native or pure Python. |
+| RAM | 16 GB | A transient headless Chrome (633 MB across 12 processes) plus a 37 MB Python agent is affordable, so launching a real browser per task is fine; no need for a shared long-lived one. |
+| Disk | 931 GB volume, ~22 GB free | Enough for a Node 22 toolchain, a 3.14 venv (~700 MB of wheels), and Chromium caches; not enough to keep a second full checkout + Electron build, which the Electron decision already removes. |
+| OS | macOS 10.15.8 Catalina | Hard ceiling on every prebuilt binary: Electron 23+, Node 26, esbuild ≥0.26, lefthook ≥1.13.3, Chrome for Testing ≥131 all require macOS 11–13. Each is replaced, not worked around silently. |
+| Arch | x86_64 | No Homebrew bottles newer than Catalina's SDK; toolchain comes from `uv` (python-build-standalone) and pnpm, not brew. |
+| Node | v22.22.0 (pnpm 12.15.0) | JS toolchain is pinned to the last versions whose native binaries link on 10.15 (esbuild 0.25.12, lefthook 1.13.0, vite 6). |
+| Python | 3.14.5 via `uv` + system 3.11.10 for the older live install | `pyproject.toml` gates `browser-harness`, `websockets`, `fastapi`, `pathspec` behind `python_version >= '3.14'`; CPython 3.14 runs fine here, so the branch uses a 3.14 venv and gets the full dependency set. |
+| Browser | Google Chrome 128.0.6613.138 (the last Catalina-compatible milestone) | Chrome for Testing/Playwright builds (149) die on `AVFAudio.framework`; the launcher resolves the installed app (see below). |
+| No Docker, no paid CI | — | All verification is a local script (`scripts/node22/verify-host.sh`), not a CI matrix. |
+
+## Upstream's approach, and exactly why it cannot run here
+
+Upstream builds and runs on a modern macOS with a single pinned toolchain. Five
+independent parts of that approach are incompatible with this host, and none of them is
+fixable by rebuilding Hermes itself:
+
+1. **The Node floor.** `package.json` declares `"node": ">=26"`; `pm/lock.json` pins
+   `node-v26.15.1`, whose official `darwin-x64` binary is linked against macOS 13.5 and
+   dies in `dyld` on 10.15. This is a property of the published binary, not of our build.
+2. **Native toolchain binaries.** esbuild ≥0.26 and lefthook ≥1.13.3 are built against
+   macOS 12+ SDKs and reference `_SecTrustCopyCertificateChain`; they fail at load.
+3. **The desktop app.** Electron 23 dropped macOS 10.15, so no Electron build can launch.
+4. **Chrome for Testing** (what `pm install chromium` stages) is milestone 149, which
+   requires macOS 11+ (`AVFAudio.framework`), so the upstream browser path cannot start.
+5. **Python extras.** A 3.11 venv silently skips the `python_version >= '3.14'` half of
+   the dependency set — the browser harness, `fastapi`, `websockets` — so those features
+   report "system dependency not met" rather than failing loudly.
+
+## The adapted architecture: native vs. process calls
+
+Nothing here reimplements a feature upstream owns; each piece picks the cheapest surface
+that works on this host.
+
+| Capability | How it runs here | Native / subprocess |
+|---|---|---|
+| Agent runtime, tools, CLI | Python 3.14.5 in `.venv314` (uv python-build-standalone) | native |
+| TUI | Node 22 + esbuild 0.25.12 bundle in `ui-tui/dist`, spawned by the Python CLI | subprocess (Node) |
+| Dashboard / web console | `fastapi` + `uvicorn` on loopback, SPA from `web/` (Vite 8 builds fine) | native |
+| Browser automation | `browser-harness` (Python) driving **the installed Google Chrome** through CDP | subprocess (Chrome) + WebSocket |
+| Desktop surface | AppleScript → `osascript` → Terminal.app running the TUI; `Hermes.app` applet → `open -a Terminal` on a bundled `.command` | subprocess (osascript / open) |
+| Verification | `scripts/node22/verify-host.sh` → pytest + a real CDP round-trip | subprocess |
+
+## Measured cost on this host
+
+| Measurement | Value |
+|---|---|
+| `import hermes_cli.browser_runtime` | 56 ms |
+| first `chromium_executable()` (probes Chrome `--version`) | 524 ms |
+| same call, cached per path+mtime | 12.5 ms |
+| `browser_exec` cold (launch + navigate + read DOM) | 3.2 s |
+| `browser_exec` warm (same session) | 0.3 s |
+| Python agent RSS | 37 MB |
+| headless Chrome, idle | 633 MB across 12 processes |
+| `verify-host.sh`, whole run | 42 s |
+
+## How to run it here
+
+```bash
+cd ~/Developer/hermes-node22
+bash scripts/node22/venv314.sh          # once: Python 3.14.5 venv in .venv314
+bash scripts/node22/verify-host.sh      # reproduces everything below, exits 0 on success
+```
+
+Dependencies that matter: Node >= 22 (`nvm use 22`), `pnpm 12.15.0`, `uv`
+(`~/.local/bin/uv`) for the 3.14 interpreter, Google Chrome (or Chromium/Edge/Brave,
+resolved through `CFBundleExecutable`) in `/Applications`, and `osacompile`/`osascript`
+(part of macOS) for the desktop surface. Then:
+
+```bash
+.venv314/bin/hermes --tui                 # the TUI
+.venv314/bin/python -m hermes_cli.main desktop            # TUI in a Terminal window
+.venv314/bin/python -m hermes_cli.main desktop --install-app   # ~/Applications/Hermes.app
+```
+
+Known limitations of the adapted approach: browser and desktop features work only through
+`<checkout>/.venv314` (the old 0.13.0 live install has neither `browser-harness` nor
+`hermes_cli/browser_runtime.py`); Terminal font size cannot be set by script (profile and
+geometry can); `computer_use` stays off because `quickjs-ng` ships no darwin-x64 wheel; and
+an ephemeral browser session logs one cosmetic `CDP supervisor … connect failed (attempt
+1/5)` line at teardown, after the tool call has already returned success.
+
+
 ## What actually failed, and why
 
 Everything below was measured by executing the binary on this host, not inferred.

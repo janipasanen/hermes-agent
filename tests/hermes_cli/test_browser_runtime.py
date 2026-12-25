@@ -1,6 +1,7 @@
 """Browser resolution uses installed PM facts and config without provisioning a browser."""
 
 import os
+import subprocess
 
 import pytest
 
@@ -261,3 +262,31 @@ def test_binary_runs_probes_and_caches_by_mtime(tmp_path, monkeypatch):
 def test_binary_runs_is_false_when_the_binary_is_gone(tmp_path):
     assert browser_runtime._binary_runs(str(tmp_path / "absent")) is False
 
+
+
+def test_binary_runs_treats_a_hang_as_not_runnable(tmp_path, monkeypatch):
+    """A binary that never answers --version must cost one timeout, not a hung launch."""
+    binary = tmp_path / "chrome"
+    binary.write_text("", encoding="utf-8")
+
+    def hang(argv, **kwargs):
+        assert kwargs.get("timeout"), "the probe must bound its own runtime"
+        raise subprocess.TimeoutExpired(cmd=argv, timeout=kwargs["timeout"])
+
+    monkeypatch.setattr(browser_runtime.subprocess, "run", hang)
+
+    assert browser_runtime._binary_runs(str(binary)) is False
+    assert browser_runtime._runnable_cache[(str(binary), os.stat(binary).st_mtime)] is False
+
+
+def test_binary_runs_treats_a_non_executable_file_as_not_runnable(tmp_path, monkeypatch):
+    binary = tmp_path / "chrome"
+    binary.write_text("#!/bin/sh\n", encoding="utf-8")
+    binary.chmod(0o644)
+
+    def deny(argv, **kwargs):
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(browser_runtime.subprocess, "run", deny)
+
+    assert browser_runtime._binary_runs(str(binary)) is False

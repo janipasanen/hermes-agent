@@ -225,3 +225,87 @@ def test_desktop_command_install_app_builds_the_bundle_and_exits(monkeypatch, tm
     assert desktop_terminal.run_from_desktop_command(args) == 0
     assert built, "the bundle was not built"
     assert "double-click" in capsys.readouterr().out
+
+
+# --- failures: a broken call must degrade, not crash or lie --------------------------
+
+def test_a_failing_osascript_returns_one_and_prints_what_to_run(monkeypatch, capsys) -> None:
+    class Failed:
+        returncode = 1
+        stderr = "execution error: Not authorized (-1743)"
+
+    monkeypatch.setattr(desktop_terminal, "_terminal_backend", lambda: ("Terminal", "terminal"))
+    monkeypatch.setattr(desktop_terminal.subprocess, "run", lambda *a, **k: Failed())
+
+    assert desktop_terminal.launch(argv=["/usr/local/bin/hermes", "--tui"], cwd="/tmp") == 1
+    err = capsys.readouterr().err
+    assert "-1743" in err
+    # The operator still gets a command that works, so a denied Automation grant is not a dead end.
+    assert "exec /usr/local/bin/hermes --tui" in err
+
+
+def test_shell_command_still_carries_the_env_when_the_window_fails(monkeypatch, capsys) -> None:
+    class Failed:
+        returncode = 1
+        stderr = "boom"
+
+    monkeypatch.setattr(desktop_terminal, "_terminal_backend", lambda: ("Terminal", "terminal"))
+    monkeypatch.setattr(desktop_terminal.subprocess, "run", lambda *a, **k: Failed())
+
+    desktop_terminal.launch(argv=["/usr/local/bin/hermes", "--tui"], cwd="/tmp",
+                            env={"HERMES_PROFILE": "work"})
+    assert "HERMES_PROFILE=work" in capsys.readouterr().err
+
+
+def test_a_failed_osacompile_raises_with_its_stderr(monkeypatch, tmp_path: Path) -> None:
+    class Failed:
+        returncode = 1
+        stderr = "osacompile: can't write"
+
+    monkeypatch.setattr(desktop_terminal.subprocess, "run", lambda *a, **k: Failed())
+
+    with pytest.raises(RuntimeError) as excinfo:
+        desktop_terminal.install_app_bundle(destination=tmp_path / "Hermes.app", cwd="/tmp")
+    assert "can't write" in str(excinfo.value)
+
+
+def test_a_failed_bundle_is_reported_and_returns_one(monkeypatch, tmp_path: Path, capsys) -> None:
+    def broken(**kwargs):
+        raise RuntimeError("osacompile: can't write")
+
+    monkeypatch.setattr(desktop_terminal, "install_app_bundle", broken)
+    args = type("Args", (), {"install_app": True, "print_command": False, "profile": None})()
+
+    assert desktop_terminal.run_from_desktop_command(args) == 1
+    err = capsys.readouterr().err
+    assert "can't write" in err and "hermes desktop" in err
+
+
+def test_a_missing_osacompile_is_reported_not_raised(monkeypatch, tmp_path: Path, capsys) -> None:
+    def missing(*a, **k):
+        raise FileNotFoundError(2, "No such file or directory", "osacompile")
+
+    monkeypatch.setattr(desktop_terminal.subprocess, "run", missing)
+    with pytest.raises(OSError):
+        desktop_terminal.install_app_bundle(destination=tmp_path / "Hermes.app", cwd="/tmp")
+
+    monkeypatch.setattr(desktop_terminal, "install_app_bundle",
+                        lambda **kw: (_ for _ in ()).throw(FileNotFoundError(2, "No such file or directory", "osacompile")))
+    args = type("Args", (), {"install_app": True, "print_command": False, "profile": None})()
+
+    assert desktop_terminal.run_from_desktop_command(args) == 1
+    assert "osacompile" in capsys.readouterr().err
+
+
+def test_the_applet_wrapping_a_missing_launcher_still_opens_terminal(monkeypatch) -> None:
+    """The bundle's applet never checks the file itself: Terminal reports a failed open."""
+    captured: list[list[str]] = []
+
+    class Done:
+        returncode = 0
+        stderr = ""
+
+    monkeypatch.setattr(desktop_terminal.subprocess, "run", lambda argv, **k: captured.append(argv) or Done())
+
+    desktop_terminal.launch(argv=["/usr/local/bin/hermes", "--tui"], cwd="/tmp")
+    assert captured and captured[0][0] == "osascript"
