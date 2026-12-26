@@ -3025,6 +3025,10 @@ def _default_to_chat(args) -> None:
 def main():
     """Main entry point for hermes CLI."""
     _set_process_title()
+    if len(sys.argv) == 1:
+        from hermes_cli.stdio import set_launch_directory_tab_title
+
+        set_launch_directory_tab_title()
     _warn_if_unsupervised_pid1()
     _advertise_agent_env()
 

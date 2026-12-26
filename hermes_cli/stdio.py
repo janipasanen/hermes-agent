@@ -1,4 +1,4 @@
-"""Windows-safe stdio configuration.
+"""Terminal stdio helpers.
 
 Forces UTF-8 on the Python side and also flips the console's code page to UTF-8 (65001). Both
 matter: Python-level only helps when Python's stdout is a real TTY; code-page flipping lets
@@ -10,9 +10,24 @@ from __future__ import annotations
 import os
 import sys
 
-__all__ = ["configure_windows_stdio", "is_windows"]
+__all__ = ["configure_windows_stdio", "is_windows", "set_launch_directory_tab_title"]
 
 _CONFIGURED = False
+
+
+def set_launch_directory_tab_title() -> None:
+    """Set the tab title before an interactive chat changes directories."""
+    if not os.isatty(0) or not os.isatty(1):
+        return
+
+    try:
+        cwd = os.getcwd()
+        folder = os.path.basename(cwd) or cwd
+        title = "".join(char for char in folder if char.isprintable())
+        os.write(1, f"\x1b]1;{title} - hermes\x07".encode("utf-8", errors="replace"))
+    except OSError:
+        # A detached terminal or a deleted working directory must not prevent startup.
+        pass
 
 
 def is_windows() -> bool:
